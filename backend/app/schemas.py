@@ -16,3 +16,12 @@ class MandateRequest(BaseModel):
 class MandateResponse(BaseModel):
     status: str
     message: str
+
+
+class AnalysisEvent(BaseModel):
+    type: str
+    title: str
+    content: str
+    tool: str | None = None
+    source: str | None = None
+    rows: list[dict[str, object]] = Field(default_factory=list)

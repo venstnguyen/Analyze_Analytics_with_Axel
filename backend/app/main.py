@@ -1,7 +1,11 @@
 from contextlib import asynccontextmanager
 from typing import Annotated
 
+import json
+from collections.abc import AsyncIterator
+
 from fastapi import Depends, FastAPI, Request
+from fastapi.responses import StreamingResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,3 +48,22 @@ async def submit_mandate(
 ) -> MandateResponse:
     result = await agent.analyze(request.mandate, session)
     return MandateResponse(**result)
+
+
+@app.post("/api/v1/mandates/stream")
+async def stream_mandate(
+    request: MandateRequest,
+    agent: Annotated[FinancialAnalystAgent, Depends(get_agent)],
+) -> StreamingResponse:
+    async def event_stream() -> AsyncIterator[str]:
+        try:
+            async for event in agent.stream_analysis(request.mandate):
+                yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+        except Exception as error:
+            yield f"event: error\ndata: {json.dumps({'type': 'error', 'title': 'Analysis failed', 'content': str(error)})}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+    )
