@@ -1,5 +1,8 @@
 import json
 import logging
+import random
+import time
+import uuid
 from collections.abc import AsyncIterator
 from typing import Annotated, Any, TypedDict
 
@@ -8,9 +11,26 @@ from langchain_core.tools import tool
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
+
+
+def retry_external_call(operation, *args, attempts: int = 3, backoff: float = 0.1, **kwargs):
+    for attempt in range(attempts):
+        try:
+            return operation(*args, **kwargs)
+        except (TimeoutError, ConnectionError, OSError) as error:
+            if attempt == attempts - 1:
+                raise
+            delay = backoff * (2 ** attempt) * (0.8 + random.random() * 0.4)
+            logger.warning(
+                "tool call retry scheduled",
+                extra={"attempt": attempt + 1, "retry_in_seconds": round(delay, 3), "error": str(error)},
+            )
+            time.sleep(delay)
+    raise RuntimeError("tool retry loop exited unexpectedly")
 
 
 class AnalystState(TypedDict):
@@ -105,8 +125,21 @@ class FinancialAnalystAgent:
         logger.info("financial analyst agent initialized", extra={"tools": list(self.tool_registry)})
 
     def _call_model(self, state: AnalystState) -> dict[str, Any]:
+        started = time.perf_counter()
+        message = self.model.invoke(state["messages"])
+        latency_ms = round((time.perf_counter() - started) * 1000, 2)
+        tool_names = [call["name"] for call in message.tool_calls]
+        logger.info(
+            "llm routing decision",
+            extra={
+                "llm_latency_ms": latency_ms,
+                "route": "tools" if tool_names else "end",
+                "tool_names": tool_names,
+                "reasoning_cycle": state["reasoning_cycles"] + 1,
+            },
+        )
         return {
-            "messages": [self.model.invoke(state["messages"])],
+            "messages": [message],
             "reasoning_cycles": state["reasoning_cycles"] + 1,
         }
 
@@ -119,30 +152,50 @@ class FinancialAnalystAgent:
         graph.add_edge("tools", "agent")
         return graph.compile()
 
-    async def analyze(self, mandate: str, session: AsyncSession) -> dict[str, str]:
+    async def analyze(
+        self,
+        mandate: str,
+        session: AsyncSession,
+        conversation_id: uuid.UUID | None = None,
+    ) -> dict[str, Any]:
+        conversation_id = conversation_id or uuid.uuid4()
         result = await self.graph.ainvoke({
             "messages": [HumanMessage(content=mandate)],
             "reasoning_cycles": 0,
         })
         final_message = result["messages"][-1]
         logger.info("analysis mandate completed", extra={"reasoning_cycles": result["reasoning_cycles"]})
+        await self._persist_messages(session, conversation_id, mandate, str(final_message.content))
         return {
             "status": "completed",
             "message": str(final_message.content),
+            "conversation_id": conversation_id,
         }
 
-    async def stream_analysis(self, mandate: str) -> AsyncIterator[dict[str, Any]]:
+    async def stream_analysis(
+        self,
+        mandate: str,
+        session: AsyncSession | None = None,
+        conversation_id: uuid.UUID | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
         """Yield explainable graph updates for a client-side live analysis view."""
+        conversation_id = conversation_id or uuid.uuid4()
+        messages: list[AnyMessage] = [HumanMessage(content=mandate)]
+        if session is not None:
+            history = await self._load_history(session, conversation_id)
+            messages = history + messages
         state = {
-            "messages": [HumanMessage(content=mandate)],
+            "messages": messages,
             "reasoning_cycles": 0,
         }
         yield {
             "type": "start",
             "title": "Mandate received",
             "content": mandate,
+            "conversation_id": str(conversation_id),
         }
 
+        final_content: str | None = None
         async for update in self.graph.astream(state, stream_mode="updates"):
             for node_name, node_update in update.items():
                 for message in node_update.get("messages", []):
@@ -150,16 +203,21 @@ class FinancialAnalystAgent:
                         yield self._tool_event(message)
                     elif isinstance(message, AIMessage) and message.content:
                         has_tool_calls = bool(message.tool_calls)
+                        if not has_tool_calls:
+                            final_content = str(message.content)
                         yield {
                             "type": "planning" if has_tool_calls else "final",
                             "title": "Agent plan" if has_tool_calls else "Synthesis complete",
                             "content": str(message.content),
                         }
 
+        if session is not None and final_content:
+            await self._persist_messages(session, conversation_id, mandate, final_content)
         yield {
             "type": "complete",
             "title": "Analysis complete",
             "content": "The agent finished evaluating the mandate.",
+            "conversation_id": str(conversation_id),
         }
 
     @staticmethod
@@ -180,3 +238,51 @@ class FinancialAnalystAgent:
             "source": payload.get("source"),
             "rows": rows,
         }
+
+    async def _persist_messages(
+        self,
+        session: AsyncSession,
+        conversation_id: uuid.UUID,
+        user_message: str,
+        assistant_message: str,
+    ) -> None:
+        try:
+            await session.execute(
+                text(
+                    "INSERT INTO conversation_messages (conversation_id, role, content) "
+                    "VALUES (:conversation_id, :role, :content)"
+                ),
+                [
+                    {"conversation_id": conversation_id, "role": "user", "content": user_message},
+                    {"conversation_id": conversation_id, "role": "assistant", "content": assistant_message},
+                ],
+            )
+            await session.commit()
+        except Exception as error:
+            await session.rollback()
+            logger.warning("conversation memory persistence unavailable", extra={"error": str(error)})
+
+    async def _load_history(
+        self,
+        session: AsyncSession,
+        conversation_id: uuid.UUID,
+    ) -> list[AnyMessage]:
+        messages: list[AnyMessage] = []
+        try:
+            result = await session.execute(
+                text(
+                    "SELECT role, content FROM conversation_messages "
+                    "WHERE conversation_id = :conversation_id "
+                    "ORDER BY created_at DESC LIMIT 20"
+                ),
+                {"conversation_id": conversation_id},
+            )
+            for role, content in reversed(result.fetchall()):
+                if role == "user":
+                    messages.append(HumanMessage(content=content))
+                elif role == "assistant":
+                    messages.append(AIMessage(content=content))
+        except Exception as error:
+            await session.rollback()
+            logger.warning("conversation memory unavailable", extra={"error": str(error)})
+        return messages

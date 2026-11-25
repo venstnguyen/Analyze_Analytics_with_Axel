@@ -9,6 +9,7 @@ export type AnalysisEvent = {
   tool?: string;
   source?: string;
   rows?: EvidenceRow[];
+  conversation_id?: string;
 };
 
 export async function* streamMandate(mandate: string): AsyncGenerator<AnalysisEvent> {

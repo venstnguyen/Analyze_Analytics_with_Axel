@@ -1,8 +1,11 @@
+import uuid
+
 from pydantic import BaseModel, Field, field_validator
 
 
 class MandateRequest(BaseModel):
     mandate: str = Field(min_length=10, max_length=4_000)
+    conversation_id: uuid.UUID | None = None
 
     @field_validator("mandate")
     @classmethod
@@ -16,6 +19,7 @@ class MandateRequest(BaseModel):
 class MandateResponse(BaseModel):
     status: str
     message: str
+    conversation_id: uuid.UUID | None = None
 
 
 class AnalysisEvent(BaseModel):
